@@ -1,0 +1,191 @@
+name: Build
+
+# 每次推送（含同步上游产生的提交）自动编译；PR 与手动触发同样会跑。
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的新提交会取消仍在跑的旧任务，避免堆积。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
+
+jobs:
+  desktop:
+    name: 桌面端编译 (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: 检出仓库与子模块
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # global.json 要求 11.0.100（rollForward: latestPatch）；同时装 10.0.x 供 net10.0 项目使用。
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      - name: 缓存 NuGet 包
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', 'global.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      - name: 显示 SDK 信息
+        shell: bash
+        run: dotnet --info
+
+      # 不直接编译 .slnx：其中包含 net11.0-android 项目，缺少 android workload 时整包会失败。
+      # 逐个编译桌面项目，Editor 会带出 Player / SharpFAI / ChartComposition 依赖。
+      - name: 编译桌面项目
+        shell: bash
+        run: |
+          set -euo pipefail
+          projects=(
+            "src/SharpFAI.Editor/SharpFAI.Editor.csproj"
+            "src/mods/SharpFAI.Mcp/SharpFAI.Mcp.csproj"
+            "src/mods/SharpFAI.RainbowUi/SharpFAI.RainbowUi.csproj"
+            "src/mods/SharpFAI.WebMirror/SharpFAI.WebMirror.csproj"
+            "build/PrepareGameAssets/PrepareGameAssets.csproj"
+            "tests/SharpFAI.Editor.Tests/SharpFAI.Editor.Tests.csproj"
+            "tests/SharpFAI.Player.Tests/SharpFAI.Player.Tests.csproj"
+          )
+          for project in "${projects[@]}"; do
+            echo "::group::$project"
+            dotnet build "$project" -c Release --nologo
+            echo "::endgroup::"
+          done
+
+  # 编译产物不可直接运行（需要本机装 .NET 运行时），所以单独打包成自包含可执行文件。
+  # 只在推送到 main 或手动触发时跑，避免每个分支都花几分钟做单文件发布。
+  package:
+    name: 打包发布产物 (Windows)
+    runs-on: windows-latest
+    needs: desktop
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    steps:
+      - name: 检出仓库与子模块
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      - name: 缓存 NuGet 包
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.props', 'global.json') }}
+          restore-keys: |
+            nuget-${{ runner.os }}-
+
+      # 复用仓库自带的发布脚本，产物布局与正式 Release 保持一致。
+      # -SkipZip：不再生成把所有平台挤在一起的大压缩包，改为下面按平台分别上传。
+      # -SkipAndroid：APK 由下方 android job 单独产出。
+      - name: 运行 publish.ps1
+        shell: pwsh
+        run: pwsh -NoProfile -File ./publish.ps1 -SkipAndroid -SkipZip
+
+      # 每个平台一个独立产物，单文件直传（archive: false），不做二次压缩。
+      # 该模式下 name 参数不生效，产物名就是文件名本身。
+      # Windows 目录里还有一个 -latest.exe 副本，必须排除，否则匹配到多个文件会导致直传失败。
+      - name: 上传 Windows x64
+        uses: actions/upload-artifact@v7
+        with:
+          path: |
+            publish/SharpFAI.Editor-win-x64-*.exe
+            !publish/SharpFAI.Editor-win-x64-latest.exe
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 上传 Linux x64
+        uses: actions/upload-artifact@v7
+        with:
+          path: publish/SharpFAI.Editor-linux-x64-*
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 上传 macOS x64
+        uses: actions/upload-artifact@v7
+        with:
+          path: publish/SharpFAI.Editor-osx-x64-*
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 上传 macOS arm64
+        uses: actions/upload-artifact@v7
+        with:
+          path: publish/SharpFAI.Editor-osx-arm64-*
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+
+      # Mods 是目录，只能打包上传。
+      - name: 上传 Mods
+        uses: actions/upload-artifact@v7
+        with:
+          name: Mods
+          path: publish/Mods
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android 编译（实验性，不阻塞）
+    runs-on: windows-latest
+    # 只在推送到 main 或手动触发时跑，避免每个分支都装一遍 android workload。
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    # Android 需要 android workload 与 Android SDK，CI 环境下不一定稳定；失败不影响桌面端结论。
+    continue-on-error: true
+    steps:
+      - name: 检出仓库与子模块
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            11.0.100
+            10.0.x
+
+      - name: 安装 android workload
+        shell: bash
+        run: dotnet workload install android
+
+      - name: 编译 Android 项目
+        shell: bash
+        run: dotnet build src/SharpFAI.Editor.Android/SharpFAI.Editor.Android.csproj -c Release --nologo
+
+      # APK 本身是压缩包，同样直传。找不到文件只告警，避免实验性 job 噪音。
+      - name: 上传 Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: src/SharpFAI.Editor.Android/bin/Release/net11.0-android/android-arm64/cn.starray.sharpfai-Signed.apk
+          archive: false
+          if-no-files-found: warn
+          retention-days: 14
+
